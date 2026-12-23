@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import EnclavePlugin from "../src/main.ts";
 import { isLocked, buildLockedNote, parseLockedNote } from "../src/format.ts";
 import { decryptContent, encryptContent } from "../src/crypto.ts";
-import { Platform, TFile, TFolder } from "obsidian";
+import { MarkdownView, Platform, TFile, TFolder } from "obsidian";
 
 // The plugin schedules its move-in prompt with window.setTimeout.
 globalThis.window ??= globalThis;
@@ -99,6 +99,13 @@ function createMockApp(filesMap) {
 		saveLocalStorage(key, data) {
 			if (data === null) this.localStorage.delete(key);
 			else this.localStorage.set(key, structuredClone(data));
+		},
+		// Obsidian's secret storage on this device.
+		secrets: new Map(),
+		secretStorage: {
+			setSecret: (id, secret) => void app.secrets.set(id, secret),
+			getSecret: (id) => app.secrets.get(id) ?? null,
+			deleteSecret: (id) => void app.secrets.delete(id),
 		},
 	};
 	return { app, files };
@@ -1275,4 +1282,204 @@ test("a ledger left in the data file by an older version is still recovered", as
 
 	assert.equal(await plugin.api.holdReason("a.md"), "exposed");
 	assert.equal("ledger" in plugin.persistedData, false, "the next save drops it from the data file");
+});
+
+// ---- locking again without the password --------------------------------
+
+/** Unlock a note, edit it, then "crash": a new plugin on the same device, with nothing in memory. */
+async function crashWithUnlockedNote({ password = "pw", scope = "vault", edited = "Edited text" } = {}) {
+	const mock = createMockApp({ "a.md": buildLockedNote(await encryptContent("Text", password, scope, 100000)) });
+	const before = new TestEnclavePlugin(mock.app);
+	before.suppliedPassword = password;
+	await before.unlockNote(mock.files.get("a.md"));
+	mock.files.get("a.md").content = edited;
+	const plugin = new TestEnclavePlugin(mock.app);
+	plugin.persistedData = before.persistedData;
+	await plugin.loadSettings();
+	return { ...mock, plugin, before, file: mock.files.get("a.md") };
+}
+
+for (const scope of ["vault", "note"]) {
+	test(`a ${scope}-password note left unlocked by a crash is locked on the next start, without asking`, async () => {
+		const { app, plugin, file } = await crashWithUnlockedNote({ scope });
+		const heard = [];
+		plugin.api.onLocked((path) => heard.push(path));
+		await plugin.recoverExposedNotes();
+
+		assert.ok(isLocked(file.content));
+		assert.equal(await decryptContent(parseLockedNote(file.content), "pw"), "Edited text");
+		assert.equal(parseLockedNote(file.content).scope, scope);
+		assert.equal(plugin.prompts, undefined);
+		assert.deepEqual(heard, ["a.md"]);
+		assert.equal(await plugin.api.holdReason("a.md"), null);
+		assert.deepEqual(plugin.getLedger(), []);
+		assert.equal(app.secrets.size, 0, "the key is gone once the note is locked");
+	});
+}
+
+test("the saved key can't open the note as it was before, and isn't in the vault or localStorage", async () => {
+	const { app, before } = await crashWithUnlockedNote();
+	const [saved] = JSON.parse([...app.secrets.values()][0]);
+	const earlier = parseLockedNote(before.getUnlockedMap().get("a.md").lockedContent);
+	assert.notEqual(saved.relock.salt, earlier.salt);
+	const elsewhere = JSON.stringify([before.persistedData, [...app.localStorage]]);
+	assert.equal(elsewhere.includes(saved.relock.key), false);
+});
+
+test("a damaged saved key is refused and the note stays as it is", async () => {
+	const { app, plugin, file } = await crashWithUnlockedNote();
+	const [id, json] = [...app.secrets][0];
+	const saved = JSON.parse(json);
+	saved[0].relock.key = Buffer.alloc(32, 7).toString("base64");
+	app.secrets.set(id, JSON.stringify(saved));
+	await plugin.loadSettings();
+	await plugin.recoverExposedNotes();
+	assert.equal(file.content, "Edited text");
+	assert.equal(await plugin.api.holdReason("a.md"), "exposed");
+});
+
+test("an exposed note is remembered over several starts until it's locked or kept plain", async () => {
+	const { app, plugin, file } = await crashWithUnlockedNote();
+	app.secrets.clear();
+	await plugin.loadSettings();
+	await plugin.recoverExposedNotes();
+
+	const again = new TestEnclavePlugin(app);
+	await again.loadSettings();
+	await again.saveSettings(); // saving before recovery must not lose it either
+	await again.recoverExposedNotes();
+	assert.equal(await again.api.holdReason("a.md"), "exposed");
+
+	await again.permanentlyDecryptNote(file);
+	assert.equal(await again.api.holdReason("a.md"), null);
+	assert.deepEqual(again.getLedger(), []);
+	assert.equal(file.content, "Edited text");
+});
+
+test("without a saved key, securing exposed notes asks for the password", async () => {
+	const { app, plugin, file } = await crashWithUnlockedNote();
+	app.secrets.clear();
+	await plugin.loadSettings();
+	await plugin.recoverExposedNotes();
+	plugin.suppliedPassword = "pw";
+	await plugin.secureExposed();
+	assert.equal(await decryptContent(parseLockedNote(file.content), "pw"), "Edited text");
+	assert.deepEqual(plugin.getLedger(), []);
+});
+
+test("on startup, a note whose editor is still loading isn't locked as an empty note", async () => {
+	const { app, plugin, file } = await crashWithUnlockedNote();
+	const view = new MarkdownView(file);
+	let buffer = "";
+	view.editor = { getValue: () => buffer, setValue: (text) => (buffer = text) };
+	app.workspace.getLeavesOfType = () => [{ view }];
+	setTimeout(() => (buffer = "Edited text"), 150);
+	await plugin.recoverExposedNotes();
+	assert.equal(await decryptContent(parseLockedNote(file.content), "pw"), "Edited text");
+	assert.equal(buffer, file.content);
+});
+
+test("unlocking works without secret storage; only the key is missing", async () => {
+	const { app, files } = createMockApp({ "a.md": buildLockedNote(await encryptContent("Text", "pw", "vault", 100000)) });
+	app.secretStorage.setSecret = () => {
+		throw new Error("Secure storage is not available.");
+	};
+	const plugin = new TestEnclavePlugin(app);
+	plugin.suppliedPassword = "pw";
+	await plugin.unlockNote(files.get("a.md"));
+	assert.equal(files.get("a.md").content, "Text");
+	assert.equal(plugin.getLedger().length, 1);
+});
+
+test("quitting waits until notes are locked, also one that's already being locked", async () => {
+	const { app, files } = createMockApp({ "a.md": buildLockedNote(await encryptContent("Text", "pw", "vault", 100000)) });
+	let quit;
+	app.workspace.on = (name, callback) => {
+		if (name === "quit") quit = callback;
+		return {};
+	};
+	app.metadataCache = { on: () => ({}) };
+	const plugin = new TestEnclavePlugin(app);
+	plugin.registerEvents();
+	const promises = [];
+	const tasks = { addPromise: (promise) => promises.push(promise) };
+
+	quit(tasks);
+	assert.equal(promises.length, 0, "nothing unlocked: Obsidian closes right away");
+
+	plugin.suppliedPassword = "pw";
+	await plugin.unlockNote(files.get("a.md"));
+	files.get("a.md").content = "Edited text";
+	plugin.inFlight.add("a.md");
+	setTimeout(() => plugin.inFlight.delete("a.md"), 120);
+	quit(tasks);
+	assert.equal(promises.length, 1);
+	await promises[0];
+	assert.equal(await decryptContent(parseLockedNote(files.get("a.md").content), "pw"), "Edited text");
+});
+
+test("a failing lock doesn't keep Obsidian from quitting", async () => {
+	const { plugin } = await crashWithUnlockedNote();
+	plugin.lockAll = async () => {
+		throw new Error("disk full");
+	};
+	await plugin.lockBeforeQuit();
+});
+
+test("after the vault password changes, the saved key belongs to the new one", async () => {
+	const { app, files } = createMockApp({ "a.md": buildLockedNote(await encryptContent("Text", "old", "vault", 100000)) });
+	const plugin = new TestEnclavePlugin(app);
+	plugin.suppliedPassword = "old";
+	await plugin.unlockNote(files.get("a.md"));
+	await plugin.resetVaultCheck();
+	plugin.cacheVaultPassword("new");
+	await plugin.refreshRelockKeys();
+
+	const next = new TestEnclavePlugin(app);
+	await next.loadSettings();
+	await next.recoverExposedNotes();
+	assert.equal(await decryptContent(parseLockedNote(files.get("a.md").content), "new"), "Text");
+});
+
+test("a crash that lost the ledger but not the saved keys still locks the note", async () => {
+	const { app, plugin, file } = await crashWithUnlockedNote({ scope: "note" });
+	app.localStorage.delete("enclave-ledger");
+	await plugin.loadSettings();
+	await plugin.recoverExposedNotes();
+	assert.equal(await decryptContent(parseLockedNote(file.content), "pw"), "Edited text");
+	assert.equal(parseLockedNote(file.content).scope, "note");
+});
+
+test("a note kept plain on purpose isn't locked by a leftover ledger entry", async () => {
+	const { plugin, file } = await crashWithUnlockedNote();
+	plugin.settings.plainNotes = ["a.md"];
+	await plugin.recoverExposedNotes();
+	assert.equal(file.content, "Edited text");
+	assert.equal(await plugin.api.holdReason("a.md"), null);
+	assert.deepEqual(plugin.getLedger(), []);
+});
+
+test("on desktop, the ledger is on disk before the plain text is written", async () => {
+	const { app, files } = createMockApp({ "a.md": buildLockedNote(await encryptContent("Text", "pw", "vault", 100000)) });
+	const flushes = [];
+	Platform.isDesktopApp = true;
+	window.electron = {
+		remote: {
+			getCurrentWebContents: () => ({
+				session: {
+					flushStorageData: () =>
+						flushes.push({ ledger: app.loadLocalStorage("enclave-ledger").length, locked: isLocked(files.get("a.md").content) }),
+				},
+			}),
+		},
+	};
+	try {
+		const plugin = new TestEnclavePlugin(app);
+		plugin.suppliedPassword = "pw";
+		await plugin.unlockNote(files.get("a.md"));
+		assert.deepEqual(flushes[0], { ledger: 1, locked: true });
+	} finally {
+		delete window.electron;
+		delete Platform.isDesktopApp;
+	}
 });

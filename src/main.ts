@@ -11,13 +11,17 @@ import {
 } from "obsidian";
 import {
 	createPasswordCheck,
+	createRelockKey,
 	decryptContent,
 	DecryptError,
 	encryptContent,
 	encryptContentVerified,
 	type EnclavePayload,
 	type EnclaveScope,
+	isRelockKey,
 	passwordMatchesCheck,
+	type RelockKey,
+	sealWithRelockKey,
 	SelfCheckError,
 } from "./crypto";
 import { buildLockedNote, FENCE_LANG, isLocked, isPayload, parseLockedNote, readScope } from "./format";
@@ -45,6 +49,12 @@ const LOCKED_VIEW_CLASS = "enclave-locked-note";
 /** How long to gather notes moved into protected folders before asking once about all of them. */
 const MOVE_BATCH_MS = 500;
 
+/** Longest that locking may hold up Obsidian's quit. */
+const QUIT_LOCK_LIMIT_MS = 10 * 1000;
+
+/** How long to wait for a note's editor to finish loading before locking it on startup. */
+const EDITOR_SETTLE_MS = 5 * 1000;
+
 /** Tracks a note that is currently decrypted on disk so it can be re-locked. */
 interface UnlockedNote {
 	password: string;
@@ -54,12 +64,27 @@ interface UnlockedNote {
 	/** The locked file as it was before unlocking, and the text it unlocked to. */
 	lockedContent: string;
 	unlockedText: string;
+	/** Prepared key to lock the note without its password, and the password it belongs to. */
+	relock: RelockKey | null;
+	relockPassword: string;
 }
 
 /** One crash-recovery ledger entry: a path that held plaintext, plus its scope. */
 interface LedgerEntry {
 	path: string;
 	scope: EnclaveScope;
+}
+
+/** A ledger entry with the prepared key to lock its note again, if there is one. */
+interface TrackedEntry extends LedgerEntry {
+	relock: RelockKey | null;
+}
+
+/** A note a crash or force-quit left in plain text. */
+interface ExposedNote {
+	file: TFile;
+	scope: EnclaveScope;
+	relock: RelockKey | null;
 }
 
 /** A note that is locked on disk, read once for a bulk operation. */
@@ -98,6 +123,13 @@ interface PersistedData {
  * unlock and lock (and conflict between devices).
  */
 const LEDGER_STORAGE_KEY = "enclave-ledger";
+
+/**
+ * The prepared keys of unlocked notes are kept in Obsidian's secret storage
+ * under a random name, saved next to the ledger. The name is random because
+ * secret storage can be shared between the vaults on a device.
+ */
+const RELOCK_ID_STORAGE_KEY = "enclave-relock-id";
 
 export default class EnclavePlugin extends Plugin {
 	settings: EnclaveSettings = { ...DEFAULT_SETTINGS };
@@ -171,8 +203,15 @@ export default class EnclavePlugin extends Plugin {
 	private lastLockedEditNotice = 0;
 
 	/** Ledger read at startup, and notes found still exposed (plaintext) after a crash. */
-	private startupLedger: LedgerEntry[] = [];
-	private exposed: { file: TFile; scope: EnclaveScope }[] = [];
+	private startupLedger: TrackedEntry[] = [];
+	private exposed: ExposedNote[] = [];
+
+	/** The prepared keys as last written to secret storage ("" for none). */
+	private savedRelockKeys = "";
+
+	/** The ledger and keys as last written through to disk, and the timer for the second write. */
+	private flushedState = "";
+	private flushTimer: number | null = null;
 
 	async onload(): Promise<void> {
 		await this.loadSettings();
@@ -222,7 +261,7 @@ export default class EnclavePlugin extends Plugin {
 		// Obsidian does NOT await an async onunload, so this is best-effort: kick off
 		// a re-lock of anything still decrypted. The persisted ledger lets the next
 		// session detect and re-secure anything this didn't finish in time.
-		void this.lockAll(true);
+		void this.lockAll(true, true);
 		this.vaultPassword = null;
 		this.separatePasswords.clear();
 		document.body.removeClass(HIDE_PROPERTIES_CLASS);
@@ -381,20 +420,18 @@ export default class EnclavePlugin extends Plugin {
 				this.movedIn.delete(file.path);
 				this.movePlainNotes(file.path, null);
 				if (file instanceof TFolder) void this.forgetProtectedUnder(file.path);
-				if (this.unlocked.delete(file.path)) {
+				if (this.untrack(file.path)) {
 					void this.persist();
 					this.updateStatusBar();
 				}
 			})
 		);
 
-		// Best-effort re-lock on app quit (in addition to onunload).
+		// Obsidian waits for the tasks added here before it closes.
 		this.registerEvent(
-			// 'quit' is a real workspace event but not in the public typings.
-			(this.app.workspace as { on(name: string, cb: () => void): import("obsidian").EventRef }).on(
-				"quit",
-				() => void this.lockAll(true)
-			)
+			this.app.workspace.on("quit", (tasks) => {
+				if (this.unlocked.size > 0) tasks.addPromise(this.lockBeforeQuit());
+			})
 		);
 
 		// Re-lock when the app/webview goes to the background. This is the ONLY
@@ -406,7 +443,7 @@ export default class EnclavePlugin extends Plugin {
 		this.registerDomEvent(window.document, "visibilitychange", () => {
 			if (window.document.hidden) this.handleHidden();
 		});
-		this.registerDomEvent(window, "pagehide", () => void this.lockAll(true));
+		this.registerDomEvent(window, "pagehide", () => void this.lockAll(true, true));
 	}
 
 	// ---- settings & persistence ----------------------------------------
@@ -436,11 +473,16 @@ export default class EnclavePlugin extends Plugin {
 		// A ledger still in the data file (saved before 1.5.1) is read once, so an
 		// update right after a crash can't lose track of exposed notes; the next save
 		// leaves it out of the file.
+		// The saved keys list their notes too, in case the ledger itself didn't reach the disk.
+		const withKeys = this.loadRelockKeys();
 		const ledger = [
 			...normalizeLedger(this.app.loadLocalStorage(LEDGER_STORAGE_KEY)),
+			...withKeys.map(({ path, scope }) => ({ path, scope })),
 			...normalizeLedger(raw?.ledger),
 		];
-		this.startupLedger = ledger.filter((entry, i) => ledger.findIndex((other) => other.path === entry.path) === i);
+		this.startupLedger = ledger
+			.filter((entry, i) => ledger.findIndex((other) => other.path === entry.path) === i)
+			.map((entry) => ({ ...entry, relock: withKeys.find((k) => k.path === entry.path)?.relock ?? null }));
 		this.savedSettings = raw?.ledger ? null : JSON.stringify(this.settings);
 	}
 
@@ -454,13 +496,119 @@ export default class EnclavePlugin extends Plugin {
 	 * settings changed, so syncing the vault doesn't pick up a change on every lock.
 	 */
 	private async persist(): Promise<void> {
-		const ledger: LedgerEntry[] = Array.from(this.unlocked, ([path, info]) => ({ path, scope: info.scope }));
+		const tracked = this.trackedEntries();
+		const ledger: LedgerEntry[] = tracked.map(({ path, scope }) => ({ path, scope }));
 		this.app.saveLocalStorage(LEDGER_STORAGE_KEY, ledger);
+		this.saveRelockKeys(tracked);
+		await this.flushLocalStorage(JSON.stringify(ledger) + this.savedRelockKeys);
 		const settings = JSON.stringify(this.settings);
 		if (settings === this.savedSettings) return;
 		const data: PersistedData = { settings: this.settings };
 		await this.saveData(data);
 		this.savedSettings = settings;
+	}
+
+	/**
+	 * Every note known to have plain text on disk: unlocked now, or left over from
+	 * an earlier session. Leftovers stay listed until they're dealt with, so
+	 * restarting again can't make Enclave forget them.
+	 */
+	private trackedEntries(): TrackedEntry[] {
+		const entries = new Map<string, TrackedEntry>();
+		for (const entry of this.startupLedger) entries.set(entry.path, entry);
+		for (const { file, scope, relock } of this.exposed) entries.set(file.path, { path: file.path, scope, relock });
+		for (const [path, { scope, relock }] of this.unlocked) entries.set(path, { path, scope, relock });
+		return Array.from(entries.values());
+	}
+
+	/**
+	 * Desktop Obsidian writes localStorage to disk only every few seconds, so a
+	 * crash right after unlocking would lose the ledger and nothing would lock the
+	 * note again. Ask for the write now. Secret storage is part of it on desktop,
+	 * but only gets there just after setSecret returns, hence the wait. The second
+	 * request covers the first one overtaking the data it was meant to write.
+	 */
+	private async flushLocalStorage(state: string): Promise<void> {
+		if (state === this.flushedState) return;
+		this.flushedState = state;
+		if (!Platform.isDesktopApp) return;
+		await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+		this.requestStorageWrite();
+		if (this.flushTimer !== null) window.clearTimeout(this.flushTimer);
+		this.flushTimer = window.setTimeout(() => {
+			this.flushTimer = null;
+			this.requestStorageWrite();
+		}, 100);
+	}
+
+	private requestStorageWrite(): void {
+		try {
+			const { electron } = window as unknown as {
+				electron?: {
+					remote?: { getCurrentWebContents(): { session: { flushStorageData(): void } } };
+				};
+			};
+			electron?.remote?.getCurrentWebContents().session.flushStorageData();
+		} catch (e) {
+			console.error("Enclave: could not write the list of unlocked notes to disk right away", e);
+		}
+	}
+
+	/** The notes an earlier session saved prepared keys for. */
+	private loadRelockKeys(): TrackedEntry[] {
+		const id: unknown = this.app.loadLocalStorage(RELOCK_ID_STORAGE_KEY);
+		if (typeof id !== "string") return [];
+		try {
+			this.savedRelockKeys = this.app.secretStorage.getSecret(id) ?? "";
+			const saved: unknown = this.savedRelockKeys ? JSON.parse(this.savedRelockKeys) : [];
+			// normalizeLedger drops malformed entries, so pick each key by its note's path.
+			const entries = Array.isArray(saved) ? (saved as (Partial<TrackedEntry> | null)[]) : [];
+			return normalizeLedger(saved).map((entry) => {
+				const relock = entries.find((e) => e?.path === entry.path)?.relock;
+				return { ...entry, relock: isRelockKey(relock) ? relock : null };
+			});
+		} catch (e) {
+			console.error("Enclave: could not read the saved keys for locking notes again", e);
+			return [];
+		}
+	}
+
+	/**
+	 * Save the prepared keys of `tracked`, dropping those of notes that are locked.
+	 * Without secret storage nothing is saved: a crash then needs the password.
+	 */
+	private saveRelockKeys(tracked: TrackedEntry[]): void {
+		const keys = tracked.filter((e) => e.relock);
+		const next = keys.length > 0 ? JSON.stringify(keys) : "";
+		if (next === this.savedRelockKeys) return;
+		try {
+			const storage = this.app.secretStorage as typeof this.app.secretStorage & {
+				/** Exists in Obsidian, but isn't in the public typings. */
+				deleteSecret?(id: string): void;
+			};
+			let id = this.app.loadLocalStorage(RELOCK_ID_STORAGE_KEY) as string | null;
+			if (typeof id !== "string") {
+				const random = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0"));
+				id = `enclave-relock-${random.join("")}`;
+				this.app.saveLocalStorage(RELOCK_ID_STORAGE_KEY, id);
+			}
+			if (next || !storage.deleteSecret) storage.setSecret(id, next);
+			else storage.deleteSecret(id);
+			this.savedRelockKeys = next;
+		} catch (e) {
+			console.error("Enclave: could not save the keys for locking notes again", e);
+		}
+	}
+
+	/** Forget that `path` has plain text on disk. Returns whether it was tracked. The caller persists. */
+	private untrack(path: string): boolean {
+		const before = this.exposed.length;
+		this.exposed = this.exposed.filter((e) => e.file.path !== path);
+		return this.unlocked.delete(path) || this.exposed.length < before;
+	}
+
+	private isExposed(path: string): boolean {
+		return this.exposed.some((e) => e.file.path === path);
 	}
 
 	// ---- command plumbing ----------------------------------------------
@@ -744,7 +892,7 @@ export default class EnclavePlugin extends Plugin {
 					new Notice(`Enclave: "${file.basename}" changed while locking — left unlocked.`);
 					return;
 				}
-				this.unlocked.delete(file.path);
+				this.untrack(file.path);
 				await this.persist();
 				this.updateStatusBar();
 				new Notice(`Enclave: locked "${file.basename}".`);
@@ -780,19 +928,11 @@ export default class EnclavePlugin extends Plugin {
 			const { plaintext, password } = opened;
 
 			try {
-				const written = await this.writeContent(file, content, plaintext);
+				const written = await this.writeUnlocked(file, content, plaintext, password, scope, payload.iterations);
 				if (!written) {
 					new Notice(`Enclave: "${file.basename}" changed while unlocking — try again.`);
 					return;
 				}
-				this.unlocked.set(file.path, {
-					password,
-					scope,
-					iterations: payload.iterations,
-					lastTouched: this.now(),
-					lockedContent: content,
-					unlockedText: plaintext,
-				});
 				if (scope === "vault") await this.vaultPasswordWorked(password);
 				await this.persist();
 				this.updateStatusBar();
@@ -806,6 +946,67 @@ export default class EnclavePlugin extends Plugin {
 	}
 
 	/**
+	 * Replace a locked note with its plain text and track it as unlocked. The
+	 * ledger and the key to lock it again are saved before the plain text is
+	 * written, so there's no moment where a crash leaves it unnoticed. Returns
+	 * false if the note changed in the meantime and was left alone.
+	 */
+	private async writeUnlocked(
+		file: TFile,
+		lockedContent: string,
+		plaintext: string,
+		password: string,
+		scope: EnclaveScope,
+		iterations: number
+	): Promise<boolean> {
+		const relockPassword = scope === "vault" ? this.vaultPassword ?? password : password;
+		const relock = await this.prepareRelock(relockPassword, iterations);
+		this.untrack(file.path);
+		this.unlocked.set(file.path, {
+			password,
+			scope,
+			iterations,
+			lastTouched: this.now(),
+			lockedContent,
+			unlockedText: plaintext,
+			relock,
+			relockPassword,
+		});
+		await this.persist();
+		// If this throws, the note stays tracked: locking it again checks what's really on disk.
+		const written = await this.writeContent(file, lockedContent, plaintext);
+		if (!written) {
+			this.unlocked.delete(file.path);
+			await this.persist();
+		}
+		return written;
+	}
+
+	/** A key to lock a note again without its password, or null if that fails; unlocking goes on without it. */
+	private async prepareRelock(password: string, iterations: number): Promise<RelockKey | null> {
+		try {
+			return await createRelockKey(password, iterations);
+		} catch (e) {
+			console.error("Enclave: could not prepare the key for locking a note again", e);
+			return null;
+		}
+	}
+
+	/** After the vault password changed, prepare new keys for the unlocked notes that will lock with it. */
+	private async refreshRelockKeys(): Promise<void> {
+		const current = this.vaultPassword;
+		if (!current) return;
+		let changed = false;
+		for (const info of Array.from(this.unlocked.values())) {
+			if (info.scope !== "vault" || info.relockPassword === current) continue;
+			info.relock = await this.prepareRelock(current, info.iterations);
+			info.relockPassword = current;
+			changed = true;
+		}
+		if (changed) await this.persist();
+	}
+
+	/**
 	 * Permanently decrypts a note, completely undoing the encryption action.
 	 * If the note was locked, prompts for the password, decrypts, and writes plaintext back to disk.
 	 * If the note was already unlocked in memory, removes it from the auto-lock registry and persists.
@@ -814,7 +1015,11 @@ export default class EnclavePlugin extends Plugin {
 	async permanentlyDecryptNote(file: TFile): Promise<void> {
 		const ran = await this.withFileLock(file.path, async () => {
 			// Case 1: Note is already unlocked in this session (plaintext on disk, tracked in unlocked map)
-			if (this.unlocked.has(file.path)) {
+			// or left in plain text by a crash, and the user wants to keep it that way.
+			if (
+				this.unlocked.has(file.path) ||
+				(this.isExposed(file.path) && !isLocked(await this.readLiveContent(file)))
+			) {
 				const confirmed = await this.confirmBulk(
 					"permanently decrypt",
 					1,
@@ -823,8 +1028,7 @@ export default class EnclavePlugin extends Plugin {
 				);
 				if (!confirmed) return;
 
-				this.unlocked.delete(file.path);
-				this.exposed = this.exposed.filter((e) => e.file.path !== file.path);
+				this.untrack(file.path);
 				this.markPlain(file.path);
 				await this.persist();
 				this.updateStatusBar();
@@ -855,8 +1059,7 @@ export default class EnclavePlugin extends Plugin {
 					new Notice(`Enclave: "${file.basename}" changed while decrypting — try again.`);
 					return;
 				}
-				this.unlocked.delete(file.path);
-				this.exposed = this.exposed.filter((e) => e.file.path !== file.path);
+				this.untrack(file.path);
 				this.markPlain(file.path);
 				if (scope === "vault") await this.vaultPasswordWorked(password);
 				await this.persist();
@@ -950,8 +1153,12 @@ export default class EnclavePlugin extends Plugin {
 		}
 	}
 
-	/** Re-encrypt a note that was previously unlocked, using its stored password. */
-	private async relock(path: string): Promise<void> {
+	/**
+	 * Re-encrypt a note that was previously unlocked, using its stored password.
+	 * When Obsidian is `closing` or being hidden, time is short, so the key
+	 * prepared at unlock is used instead of deriving a new one.
+	 */
+	private async relock(path: string, closing = false): Promise<void> {
 		await this.withFileLock(path, async () => {
 			const info = this.unlocked.get(path);
 			if (!info) return;
@@ -986,7 +1193,11 @@ export default class EnclavePlugin extends Plugin {
 				const next =
 					content === info.unlockedText && password === info.password
 						? info.lockedContent
-						: buildLockedNote(await this.seal(content, password, info.scope, info.iterations));
+						: buildLockedNote(
+								closing && info.relock && info.relockPassword === password
+									? await sealWithRelockKey(content, info.relock, info.scope)
+									: await this.seal(content, password, info.scope, info.iterations)
+							);
 				const written = await this.writeContent(file, content, next);
 				if (!written) {
 					new Notice(`Enclave: "${file.basename}" changed while locking — left unlocked, will retry.`);
@@ -1003,7 +1214,34 @@ export default class EnclavePlugin extends Plugin {
 		});
 	}
 
-	async lockAll(silent = false): Promise<void> {
+	/**
+	 * Lock every note before Obsidian quits. Obsidian doesn't close until this
+	 * settles, and never closes if it fails, so it always resolves in time;
+	 * anything left is locked on the next start.
+	 */
+	private async lockBeforeQuit(): Promise<void> {
+		const deadline = this.now() + QUIT_LOCK_LIMIT_MS;
+		const pause = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+		const lock = async () => {
+			await this.lockAll(true, true);
+			// A note that's busy, e.g. already being locked, is skipped: wait for it.
+			while (this.now() < deadline && Array.from(this.unlocked.keys()).some((path) => this.inFlight.has(path))) {
+				await pause(50);
+				await this.lockAll(true, true);
+			}
+		};
+		await new Promise<void>((resolve) => {
+			const limit = window.setTimeout(resolve, QUIT_LOCK_LIMIT_MS);
+			void lock()
+				.catch((e) => console.error("Enclave: failed to lock notes before quitting", e))
+				.finally(() => {
+					window.clearTimeout(limit);
+					resolve();
+				});
+		});
+	}
+
+	async lockAll(silent = false, closing = false): Promise<void> {
 		// A bulk run manages its own locking; a user-triggered lock-all (status-bar
 		// click / command, silent=false) must not interfere with it. The quit/
 		// background re-lock paths pass silent=true and are allowed to force through.
@@ -1013,7 +1251,7 @@ export default class EnclavePlugin extends Plugin {
 		}
 		const paths = Array.from(this.unlocked.keys());
 		for (const path of paths) {
-			await this.relock(path);
+			await this.relock(path, closing);
 		}
 		if (!silent) {
 			new Notice(
@@ -1134,7 +1372,7 @@ export default class EnclavePlugin extends Plugin {
 					try {
 						const payload = await this.seal(content, password, scope, this.settings.iterations);
 						if (await this.writeContent(file, content, buildLockedNote(payload))) {
-							this.unlocked.delete(file.path);
+							this.untrack(file.path);
 							locked++;
 						} else {
 							changed++;
@@ -1225,7 +1463,10 @@ export default class EnclavePlugin extends Plugin {
 			try {
 				const content = await this.readLiveContent(file);
 				const payload = parseLockedNote(content);
-				if (!payload || !isLocked(content)) continue;
+				if (!payload || !isLocked(content)) {
+					if (this.isExposed(file.path)) set.alreadyUnlocked.push(file);
+					continue;
+				}
 				const scope = payload.scope ?? readScope(content);
 				(scope === "note" ? set.note : set.vault).push({ file, content, payload });
 			} catch (e) {
@@ -1317,18 +1558,7 @@ export default class EnclavePlugin extends Plugin {
 				const ran = await this.withFileLock(file.path, async () => {
 					try {
 						const plaintext = await decryptContent(payload, password);
-						if (await this.writeContent(file, content, plaintext)) {
-							this.unlocked.set(file.path, {
-								password,
-								scope,
-								iterations: payload.iterations,
-								lastTouched: this.now(),
-								lockedContent: content,
-								unlockedText: plaintext,
-							});
-							// Persist per note so a crash mid-bulk still leaves a recoverable
-							// ledger of the plaintext we've already written (matches unlockNote).
-							await this.persist();
+						if (await this.writeUnlocked(file, content, plaintext, password, scope, payload.iterations)) {
 							if (scope === "note") this.rememberPassword(noteKey(file.path), password);
 							unlockedCount++;
 							if (scope === "vault") vaultDone++;
@@ -1417,8 +1647,7 @@ export default class EnclavePlugin extends Plugin {
 			// 1. Untrack and finalize notes that were already unlocked (plaintext on disk)
 			for (const file of set.alreadyUnlocked) {
 				const ran = await this.withFileLock(file.path, async () => {
-					this.unlocked.delete(file.path);
-					this.exposed = this.exposed.filter((e) => e.file.path !== file.path);
+					this.untrack(file.path);
 					this.markPlain(file.path);
 					decryptedCount++;
 				});
@@ -1431,8 +1660,7 @@ export default class EnclavePlugin extends Plugin {
 					try {
 						const plaintext = await decryptContent(payload, password);
 						if (await this.writeContent(file, content, plaintext)) {
-							this.unlocked.delete(file.path);
-							this.exposed = this.exposed.filter((e) => e.file.path !== file.path);
+							this.untrack(file.path);
 							this.markPlain(file.path);
 							decryptedCount++;
 							if (scope === "vault") vaultDone++;
@@ -1558,47 +1786,85 @@ export default class EnclavePlugin extends Plugin {
 
 	// ---- crash recovery -------------------------------------------------
 
-	/** After load, find notes the ledger says were unlocked but are still plaintext. */
+	/**
+	 * After load, find notes the ledger says were unlocked but are still plaintext,
+	 * and lock those whose key was saved. The rest stay listed, on this start and
+	 * later ones, until the user locks them or decides to keep them plain.
+	 */
 	private async recoverExposedNotes(): Promise<void> {
-		const exposed: { file: TFile; scope: EnclaveScope }[] = [];
-		for (const entry of this.startupLedger) {
-			const file = this.app.vault.getAbstractFileByPath(entry.path);
-			if (file instanceof TFile && file.extension === "md") {
-				try {
-					if (!isLocked(await this.app.vault.read(file))) exposed.push({ file, scope: entry.scope });
-				} catch {
-					/* unreadable; skip */
-				}
+		const exposed: ExposedNote[] = [];
+		for (const { path, scope, relock } of this.startupLedger) {
+			const file = this.app.vault.getAbstractFileByPath(path);
+			if (!(file instanceof TFile) || file.extension !== "md" || this.unlocked.has(path)) continue;
+			// Permanently decrypted just before a crash that kept the old ledger: it's plain on purpose.
+			if (this.settings.plainNotes.includes(path)) continue;
+			try {
+				if (isLocked(await this.app.vault.read(file))) continue;
+			} catch (e) {
+				console.error("Enclave: could not read a note that was left unlocked", path, e);
 			}
+			exposed.push({ file, scope, relock });
 		}
 		this.exposed = exposed;
-		// Clear the stale on-disk ledger now that we've captured it (unlocked is empty
-		// at startup, so this writes an empty ledger).
+		this.startupLedger = [];
 		await this.persist();
-		if (exposed.length > 0) {
+
+		const secured = await this.lockWithSavedKeys();
+		if (secured > 0) {
+			new Notice(`Enclave: locked ${secured} note(s) that were still unlocked when Obsidian last closed.`);
+		}
+		if (this.exposed.length > 0) {
 			new Notice(
-				`Enclave: ${exposed.length} note(s) may have been left unlocked after an unclean shutdown. ` +
+				`Enclave: ${this.exposed.length} note(s) may have been left unlocked after an unclean shutdown. ` +
 					`Run "Enclave: secure notes left exposed" to re-encrypt them.`,
 				12000
 			);
 		}
 	}
 
-	/** Re-encrypt one exposed note at its ORIGINAL scope. Returns true if it ends up locked. */
+	/** Lock the exposed notes whose key was saved when they were unlocked. Returns how many. */
+	private async lockWithSavedKeys(): Promise<number> {
+		let secured = 0;
+		for (const entry of this.exposed.slice()) {
+			const { relock, scope } = entry;
+			if (relock && (await this.lockExposed(entry, (content) => sealWithRelockKey(content, relock, scope)))) secured++;
+		}
+		if (secured > 0) await this.persist();
+		return secured;
+	}
+
+	/**
+	 * A note's content once its editors show what's on disk. While Obsidian starts,
+	 * an open note's editor can still be empty; locking that would replace the note
+	 * with an encrypted blank. Returns null if they don't come to agree.
+	 */
+	private async readSettledContent(file: TFile): Promise<string | null> {
+		const unix = (text: string) => text.replace(/\r\n?/g, "\n"); // editors normalize line endings
+		const deadline = this.now() + EDITOR_SETTLE_MS;
+		for (;;) {
+			const disk = await this.app.vault.read(file);
+			const views = this.findEditorViews(file);
+			if (views.every((v) => unix(v.editor.getValue()) === unix(disk))) {
+				return views.length > 0 ? views[0].editor.getValue() : disk;
+			}
+			if (this.now() >= deadline) return null;
+			await new Promise<void>((resolve) => window.setTimeout(resolve, 100));
+		}
+	}
+
+	/** Re-encrypt one exposed note and stop tracking it. Returns true if it ends up locked. The caller persists. */
 	private async lockExposed(
-		entry: { file: TFile; scope: EnclaveScope },
-		password: string
+		entry: ExposedNote,
+		seal: (content: string) => Promise<EnclavePayload>
 	): Promise<boolean> {
 		let ok = false;
 		await this.withFileLock(entry.file.path, async () => {
-			const content = await this.readLiveContent(entry.file);
-			if (isLocked(content)) {
-				ok = true; // someone already re-locked it
-				return;
-			}
 			try {
-				const payload = await this.seal(content, password, entry.scope, this.settings.iterations);
-				ok = await this.writeContent(entry.file, content, buildLockedNote(payload));
+				const content = await this.readSettledContent(entry.file);
+				if (content === null) return;
+				// It may have been locked meanwhile, e.g. by a sync.
+				ok = isLocked(content) || (await this.writeContent(entry.file, content, buildLockedNote(await seal(content))));
+				if (ok) this.untrack(entry.file.path);
 			} catch (e) {
 				console.error("Enclave: failed to secure exposed note", entry.file.path, e);
 			}
@@ -1607,47 +1873,36 @@ export default class EnclavePlugin extends Plugin {
 	}
 
 	private async secureExposed(): Promise<void> {
-		// Vault-scoped notes re-lock with the vault password. Separate-password notes
-		// CANNOT be faithfully recovered (their password was only in memory), so we
-		// prompt for a new password per note rather than silently re-keying them to
-		// the vault password.
+		let secured = await this.lockWithSavedKeys();
+		// What's left has no usable saved key. Vault-scoped notes lock with the vault
+		// password. A separate password was only in memory, so we prompt for a new one
+		// per note rather than silently re-keying them to the vault password.
 		const vaultNotes = this.exposed.filter((e) => e.scope === "vault");
 		const noteNotes = this.exposed.filter((e) => e.scope === "note");
-		const stillExposed: { file: TFile; scope: EnclaveScope }[] = [];
-		let secured = 0;
+		const sealWith = (entry: ExposedNote, password: string) => (content: string) =>
+			this.seal(content, password, entry.scope, this.settings.iterations);
 
-		if (vaultNotes.length > 0) {
-			const password = await this.ensureVaultPassword(true);
-			if (!password) {
-				new Notice("Enclave: cancelled — no notes were changed.");
-				return;
-			}
+		const vaultPassword = vaultNotes.length > 0 ? await this.ensureVaultPassword(true) : null;
+		if (vaultPassword) {
 			for (const entry of vaultNotes) {
-				if (await this.lockExposed(entry, password)) secured++;
-				else stillExposed.push(entry);
+				if (await this.lockExposed(entry, sealWith(entry, vaultPassword))) secured++;
 			}
 		}
 
-		for (const entry of noteNotes) {
+		// Cancelling the vault password cancels the rest too.
+		for (const entry of vaultNotes.length > 0 && !vaultPassword ? [] : noteNotes) {
 			const password = await this.promptPassword({
 				title: `Re-secure "${entry.file.basename}"`,
 				description: `This note used its own password, which can't be recovered after a crash. Set a NEW password to re-encrypt it (or cancel to leave it for now).`,
 				confirm: true,
 				cta: "Lock",
 			});
-			if (!password) {
-				stillExposed.push(entry);
-				continue;
-			}
-			if (await this.lockExposed(entry, password)) secured++;
-			else stillExposed.push(entry);
+			if (password && (await this.lockExposed(entry, sealWith(entry, password)))) secured++;
 		}
 
-		this.exposed = stillExposed;
-		new Notice(
-			`Enclave: secured ${secured} note(s).` +
-				(stillExposed.length ? ` ${stillExposed.length} still exposed.` : "")
-		);
+		await this.persist();
+		const left = this.exposed.length;
+		new Notice(`Enclave: secured ${secured} note(s).` + (left ? ` ${left} still exposed.` : ""));
 	}
 
 	// ---- vault password session ----------------------------------------
@@ -1841,6 +2096,7 @@ export default class EnclavePlugin extends Plugin {
 		if (this.device().rememberPasswords === "none") return;
 		this.vaultPassword = password;
 		this.vaultPasswordSetAt = this.now();
+		void this.refreshRelockKeys().catch((e) => console.error("Enclave: could not refresh saved keys", e));
 	}
 
 	/** What happens to a separate password after it's entered, for the prompts that set one. */
@@ -1861,7 +2117,7 @@ export default class EnclavePlugin extends Plugin {
 	/** See EnclaveApi.holdReason. */
 	private async holdReason(path: string): Promise<HoldReason | null> {
 		if (this.unlocked.has(path)) return "unlocked";
-		if (this.exposed.some((e) => e.file.path === path)) return "exposed";
+		if (this.isExposed(path)) return "exposed";
 		if (!path.toLowerCase().endsWith(".md") || !this.protectedFolderOf(path)) return null;
 		if (this.settings.plainNotes.includes(path)) return null;
 		const file = this.app.vault.getAbstractFileByPath(path);
@@ -2118,8 +2374,9 @@ export default class EnclavePlugin extends Plugin {
 		if (info) {
 			this.unlocked.delete(oldPath);
 			this.unlocked.set(file.path, info);
-			void this.persist();
 		}
+		// An exposed note is tracked by its file, which already has the new path.
+		if (info || this.isExposed(file.path)) void this.persist();
 		if (this.lastActiveFile === oldPath) this.lastActiveFile = file.path;
 		if (this.newInProtected.delete(oldPath)) this.newInProtected.add(file.path);
 		if (this.movedIn.delete(oldPath)) this.movedIn.add(file.path);
@@ -2214,7 +2471,7 @@ export default class EnclavePlugin extends Plugin {
 	 * desktop only if the setting is on, as quitting and the timer still lock.
 	 */
 	private handleHidden(): void {
-		if (Platform.isMobile || this.settings.lockWhenHidden) void this.lockAll(true);
+		if (Platform.isMobile || this.settings.lockWhenHidden) void this.lockAll(true, true);
 	}
 
 	private async sweep(): Promise<void> {

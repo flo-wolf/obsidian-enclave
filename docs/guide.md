@@ -123,7 +123,7 @@ All actions are also in the command palette:
 | Unlock every locked note in the vault | Whole vault |
 | Permanently decrypt every locked note in the vault | Whole vault |
 | Lock all notes and forget passwords | Locks every unlocked note, then clears every password from memory |
-| Secure notes left exposed (after a crash) | Only shown when needed, see [below](#while-a-note-is-unlocked) |
+| Secure notes left exposed (after a crash) | Only shown when a note couldn't be locked on its own, see [below](#while-a-note-is-unlocked) |
 
 While notes are unlocked, the status bar shows how many (for example
 "1 unlocked"). Click it to lock them all. It disappears once everything is
@@ -186,12 +186,25 @@ until it is locked again. Enclave keeps that window short:
 
 - It re-locks a note when you navigate away from it.
 - It re-locks notes that have been idle for 5 minutes (configurable).
-- It re-locks everything when Obsidian quits, and when it's hidden: on mobile
+- It re-locks everything when Obsidian quits (Obsidian waits for that before it closes), and when it's hidden: on mobile
   whenever the app goes to the background, on desktop when you minimize it or
   switch to another space (you can turn that off in the settings).
 
-If Obsidian crashes while notes are unlocked, Enclave notices on the next start
-and offers **Secure notes left exposed** to encrypt them again.
+If Obsidian crashes or is force-quit while notes are unlocked, Enclave locks
+them on the next start, without asking for a password. They still open with the
+password they had.
+
+This works because unlocking a note also prepares a key for locking it again.
+The key is kept in Obsidian's secret storage on this device, which the operating
+system encrypts where it can, and is removed as soon as the note is locked. It
+isn't your password and opens no note that's already locked. Only the next
+locked version of that note is encrypted with it, so someone who copied the key
+from your device while the note was unlocked could read that one version.
+
+If there's no saved key, for example because secret storage isn't available,
+Enclave says so on every start until you either run **Secure notes left exposed**
+to lock the notes with a password, or permanently decrypt them to keep them as
+normal notes.
 
 ### Password checks
 

@@ -1,2 +1,4 @@
-- A new, shorter README about what Enclave does for you, with all the details in the [Enclave guide](https://github.com/flo-wolf/obsidian-enclave/blob/main/docs/guide.md).
-- Meet [Envoy](https://github.com/flo-wolf/obsidian-envoy): sync your vault across iPhone, Android, Mac, Windows and Linux through your own private GitLab project. With Enclave, your locked notes only ever leave your device encrypted.
+- **Notes lock when you quit.** Obsidian now waits for Enclave to finish locking before it closes. Until now it could close first and leave a note unlocked.
+- **After a crash, notes lock on their own.** If Obsidian crashes or is force-quit while a note is unlocked, Enclave locks it on the next start without asking for a password, also when the note has its own password. The [guide](https://github.com/flo-wolf/obsidian-enclave/blob/main/docs/guide.md#while-a-note-is-unlocked) explains how.
+- **Unlocked notes aren't forgotten.** If a note can't be locked on its own, Enclave reminds you on every start until you lock it or permanently decrypt it. Until now it only told you once.
+- Your locked notes stay exactly as they are, and older versions of Enclave can open notes locked by this one.

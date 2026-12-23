@@ -75,7 +75,8 @@ function fromBase64(b64: string): Uint8Array {
 async function deriveKey(
 	password: string,
 	salt: Uint8Array,
-	iterations: number
+	iterations: number,
+	extractable = false
 ): Promise<CryptoKey> {
 	const baseKey = await crypto.subtle.importKey(
 		"raw",
@@ -88,7 +89,7 @@ async function deriveKey(
 		{ name: "PBKDF2", salt, iterations, hash: "SHA-256" },
 		baseKey,
 		{ name: "AES-GCM", length: KEY_BITS },
-		false,
+		extractable,
 		["encrypt", "decrypt"]
 	);
 }
@@ -201,4 +202,84 @@ export async function passwordMatchesCheck(check: EnclavePayload, password: stri
 		if (e instanceof DecryptError) return false;
 		throw e;
 	}
+}
+
+/**
+ * A key prepared while a note's password is known, so the note can be locked
+ * again later without it. It produces an ordinary locked note that opens with
+ * the password. It opens nothing locked before: it belongs to a fresh salt.
+ */
+export interface RelockKey {
+	iterations: number;
+	/** base64-encoded random salt the key was derived with */
+	salt: string;
+	/** base64-encoded AES key */
+	key: string;
+	/** base64-encoded SHA-256 over the fields above, see {@link sealWithRelockKey} */
+	digest: string;
+}
+
+async function relockDigest(iterations: number, salt: string, key: string): Promise<string> {
+	return toBase64(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${iterations}|${salt}|${key}`)));
+}
+
+/** Derive a key from `password` that can lock one note later, without the password. */
+export async function createRelockKey(password: string, iterations: number): Promise<RelockKey> {
+	const saltBytes = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
+	const derived = await deriveKey(password, saltBytes, iterations, true);
+	const salt = toBase64(saltBytes);
+	const key = toBase64(await crypto.subtle.exportKey("raw", derived));
+	return { iterations, salt, key, digest: await relockDigest(iterations, salt, key) };
+}
+
+export function isRelockKey(value: unknown): value is RelockKey {
+	const k = value as RelockKey | null;
+	return (
+		typeof k === "object" &&
+		k !== null &&
+		Number.isInteger(k.iterations) &&
+		typeof k.salt === "string" &&
+		typeof k.key === "string" &&
+		typeof k.digest === "string"
+	);
+}
+
+/**
+ * Encrypt with a prepared key instead of a password. A key damaged in storage
+ * would lock the note so that its password no longer opens it, and without the
+ * password a round trip can't notice, so the key's digest is checked first.
+ * Throws {@link SelfCheckError} rather than return anything doubtful.
+ */
+export async function sealWithRelockKey(
+	plaintext: string,
+	relock: RelockKey,
+	scope: EnclaveScope
+): Promise<EnclavePayload> {
+	const { iterations, salt, key: rawKey } = relock;
+	if (
+		iterations < MIN_ITERATIONS ||
+		iterations > MAX_ITERATIONS ||
+		(await relockDigest(iterations, salt, rawKey)) !== relock.digest
+	) {
+		throw new SelfCheckError("The saved key for locking this note again is damaged.");
+	}
+	const key = await crypto.subtle.importKey("raw", fromBase64(rawKey), { name: "AES-GCM" }, false, [
+		"encrypt",
+		"decrypt",
+	]);
+	const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
+	const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(plaintext));
+	const roundTrip = new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct));
+	if (roundTrip !== plaintext) throw new SelfCheckError();
+	return {
+		v: 1,
+		alg: "AES-GCM",
+		kdf: "PBKDF2",
+		hash: "SHA-256",
+		iterations,
+		salt,
+		iv: toBase64(iv),
+		ct: toBase64(ct),
+		scope,
+	};
 }
